@@ -1,0 +1,159 @@
+******************** REDIS NOTES ********************
+
+# DEFINITIONS
+
+1. Redis:- 
+Open-source in-memory key-value data store.
+
+2. Streams:-
+Data structure which acts like an append-only log store but eliminates the drawbacks of a typical append-only log store e.g:- O(1) append, O(log N + M) range lookup, etc.
+
+# STRUCTURE
+
+[stream]
+race:england
+    [ENTRY ID]
+    (Time-SequenceID)
+- 1692632086370-0: {"rider": "Castilla", "age": "25", ...}
+- 1692632089931-0: {"rider": "Kelly", "age": "31", ...}
+
+[stream]
+jobs
+      [ENTRY ID]
+      (Time-SequenceID)
+- 1733292060100-0: {"job_id": "job-101", "task": "summarize", "payload": "Call transcript #1...", "attempt": "1"}
+- 1733292060450-0: {"job_id": "job-102", "task": "extract",   "payload": "Invoice PDF #42...",   "attempt": "1"}
+- 1733292060450-1: {"job_id": "job-103", "task": "sentiment", "payload": "Support chat #9...",   "attempt": "1"}
+
+[stream]
+jobs:dlq
+      [ENTRY ID]
+      (Time-SequenceID)
+- 1733292095000-0: {"original_id": "1733292060450-0", "job_id": "job-102", "error": "Timeout after 3 retries", "retries": "3"}
+
+# OPERATIONS
+
+I. WRITE:-
+
+1. XADD:-
+- Adds an entry to an existing stream. If stream doesn't exist already, creates it.
+- Syntax:
+  XADD race:england * rider Han age 33
+       [STREAM] [ENTRY_ID] [ELEMENTS]
+- XADD (appending to the end) is O(1).
+
+II. READ:-
+
+1. XRANGE:-
+- Get entries in ascending order (from old to new).
+- Syntax:
+  1) XRANGE race:england - + (Grabs all entries from oldest (-) to newest (+))
+  2) XRANGE race:england 1692632086370 1692632086372 COUNT 3 (Grabs first 3 entries from 3 millisecond window)
+  3) XRANGE race:england + - (Will always give empty list. XRANGE only grabs entries from old to new)
+- XRANGE (range lookup by ID) is O(log N + M) (where N = total entries in the stream, M = returned entries).
+
+2. XREVRANGE:-
+- Get entries in descending order (from new to old).
+- Syntax:
+  1) XREVRANGE race:england + - (Grabs all entries from newest (+) to oldest (-))
+  2) XREVRANGE race:england 1692632086373 1692632086370 COUNT 5 (Grabs last 5 entries from 4 millisecond window)
+  3) XREVRANGE race:england - + (Will always give empty list. XREVRANGE only grabs entries from new to old)
+- XREVRANGE (range lookup by ID) is O(log N + M) (where N = total entries in the stream, M = returned entries).
+
+III. LISTEN:-
+
+1. XREAD:-
+- Listens for entries strictly newer than the given ID (exclusive: entry_id > given_id).
+- Broadcasts (fan-out) to all readers; does NOT load-balance across workers or track read/ack status (use XREADGROUP for worker queues).
+- Syntax:
+
+i. Non-blocking (returns immediately; empty/nil if no newer entries exist)
+> XREAD COUNT 2 STREAMS race:france 0
+1) 1) "race:france"
+   2) 1) 1) "1692632086370-0"
+         2) 1) "rider"
+            2) "Castilla"
+            3) "speed"
+            4) "30.2"
+            5) "position"
+            6) "1"
+            7) "location_id"
+            8) "1"
+      2) 1) "1692632094485-0"
+         2) 1) "rider"
+            2) "Norem"
+            3) "speed"
+            4) "28.8"
+            5) "position"
+            6) "3"
+            7) "location_id"
+            8) "1"
+
+ii. Blocking (waits up to <ms> for new entries; BLOCK 0 = wait forever)
+> XREAD BLOCK 0 STREAMS race:france $
+- Special ID '$' -> Only receive brand-new messages added AFTER this XREAD starts blocking.
+- COUNT N with BLOCK -> Max cap ("up to N"), NOT a minimum wait; wakes up immediately as soon as 1 message arrives (omitting COUNT returns ALL available messages at once).
+
+iii. Multiple Streams (list all stream names first, then matching IDs in the same order)
+> XREAD BLOCK 5000 STREAMS jobs jobs:dlq $ $
+
+IV. CONSUMER GROUP:-
+- Used when multiple workers (consumers) share the workload from the SAME stream without duplicating jobs.
+- Example: Stream has messages 1..7 and 3 consumers (C1, C2, C3) -> Redis load-balances them:
+  1 -> C1 | 2 -> C2 | 3 -> C3 | 4 -> C1 | 5 -> C2 | 6 -> C3 | 7 -> C1
+
+1. XGROUP CREATE:-
+- Creates a consumer group on a stream (run once at worker startup; catch BUSYGROUP error if it already exists).
+- Syntax:
+  > XGROUP CREATE race:italy italy_riders $ MKSTREAM
+  - '$' -> Only deliver messages added AFTER group creation ('0' -> deliver all historical messages from start).
+  - 'MKSTREAM' -> Auto-create an empty stream if it doesn't exist yet (prevents error on fresh Redis).
+
+2. XREADGROUP:-
+- Reads messages from a stream as a specific consumer inside a group; moves delivered entries into the Pending Entries List (PEL) until XACKed.
+- Syntax:
+  > XREADGROUP GROUP italy_riders Alice COUNT 1 BLOCK 5000 STREAMS race:italy >
+  - '>' -> Special ID meaning "give me brand-new messages never delivered to ANY consumer in this group yet."
+  - '0' -> Special ID meaning "re-read MY own unacknowledged pending messages from the PEL (for crash recovery/retries)."
+
+3. XACK:-
+- Marks one or more pending messages as successfully processed and removes them from the group's PEL.
+- Syntax:
+  > XACK race:italy italy_riders 1692632639151-0
+
+4. XPENDING:-
+- Inspects unacknowledged messages sitting in the PEL (shows consumer owner, idle time in ms, and delivery/retry count).
+- Syntax:
+  > XPENDING race:italy italy_riders - + 10   (Lists up to 10 pending entries with delivery count & idle time)
+
+5. XAUTOCLAIM (or XCLAIM):-
+- Transfers ownership of stale/timed-out pending messages from a crashed or stuck consumer to an active consumer for retry (or DLQ routing if retry_count > 3).
+- Syntax:
+  > XAUTOCLAIM race:italy italy_riders Bob 60000 0-0 COUNT 5   (Claims pending msgs idle > 60s)
+
+## Example Scenario:-
+```
+> XADD race:italy * rider Castilla
+"1692632639151-0"
+> XADD race:italy * rider Royce
+"1692632647899-0"
+> XADD race:italy * rider Sam-Bodden
+"1692632662819-0"
+> XADD race:italy * rider Prickett
+"1692632670501-0"
+> XADD race:italy * rider Norem
+"1692632678249-0"
+> XREADGROUP GROUP italy_riders Alice COUNT 1 STREAMS race:italy >
+1) 1) "race:italy"
+   2) 1) 1) "1692632639151-0"
+         2) 1) "rider"
+            2) "Castilla"
+```
+
+V. METADATA:-
+
+1. XLEN:-
+- Returns the total number of entries currently in a stream (returns 0 if stream doesn't exist).
+- Syntax:
+  XLEN jobs
+- XLEN is O(1).
