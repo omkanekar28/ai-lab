@@ -9,6 +9,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read          # Default least-privilege for all jobs
+
 jobs:
   lint-and-test:
     runs-on: ubuntu-latest
@@ -35,3 +38,56 @@ jobs:
         env:
           OTEL_MODE: "memory"
         run: pytest
+
+  build-scan-push:
+    needs: lint-and-test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write     # Only this job can push to ghcr.io
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build Docker image (local for scanning)
+        uses: docker/build-push-action@v5
+        with:
+          context: ./03-llm-observability-ci
+          load: true
+          push: false
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/llm-observability-ci:latest
+            ghcr.io/${{ github.repository_owner }}/llm-observability-ci:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Scan image for vulnerabilities (Trivy)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ghcr.io/${{ github.repository_owner }}/llm-observability-ci:${{ github.sha }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+
+      - name: Push Docker image to GHCR
+        uses: docker/build-push-action@v5
+        with:
+          context: ./03-llm-observability-ci
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/llm-observability-ci:latest
+            ghcr.io/${{ github.repository_owner }}/llm-observability-ci:${{ github.sha }}
+          cache-from: type=gha

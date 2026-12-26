@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.egg-info/
+tests/
+.venv/
+ai_venv/
+.git/
